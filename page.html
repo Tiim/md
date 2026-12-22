@@ -50,6 +50,48 @@ dt { font-weight: 600; }
 dd { margin: 0 0 .5em 1em; }
 details.frontmatter { margin: 0 0 1em; }
 details.frontmatter > summary { cursor: pointer; color: var(--muted); font-size: 85%; margin-bottom: .5em; }
+article img.zoomable { cursor: zoom-in; }
+
+/* Table of contents: collapsed above the article, or a sticky sidebar when there is room. */
+#toc { margin: 0 0 24px; padding: 8px 16px; border: 1px solid var(--border); border-radius: 6px; font-size: 14px; }
+#toc > summary { cursor: pointer; font-weight: 600; }
+#toc ul { list-style: none; margin: 8px 0 0; padding: 0; }
+#toc a { color: var(--muted); }
+#toc a:hover { color: var(--link); }
+@media (min-width: 1000px) {
+  body:has(> #toc:not([hidden])) {
+    display: grid; grid-template-columns: 240px minmax(0, 852px); gap: 0 40px;
+    justify-content: center; align-items: start; max-width: none;
+  }
+  #toc {
+    position: sticky; top: 32px; max-height: calc(100vh - 64px); overflow: auto;
+    margin: 0; padding: 0 16px 0 0; border-width: 0 1px 0 0; border-radius: 0;
+  }
+}
+
+/* Pan/zoom stages: inline mermaid charts and the fullscreen viewer. */
+.stage { position: relative; overflow: hidden; touch-action: pan-x pan-y; }
+.stage > .content { position: absolute; top: 0; left: 0; max-width: none !important; }
+.stage.zoomed { cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none; }
+.stage.dragging { cursor: grabbing; }
+pre.mermaid.stage { padding: 0; min-height: 40px; }
+.tools { position: absolute; top: 4px; right: 4px; z-index: 1; display: flex; gap: 4px; }
+.tools button {
+  width: 32px; height: 32px; padding: 0; font: 18px/1 system-ui, sans-serif; cursor: pointer;
+  color: var(--fg); background: var(--code-bg); border: 1px solid var(--border); border-radius: 6px;
+}
+.tools button:hover { border-color: var(--muted); }
+@media (hover: hover) {
+  pre.mermaid .tools { opacity: 0; transition: opacity .15s; }
+  pre.mermaid:hover .tools, pre.mermaid:focus-within .tools { opacity: 1; }
+}
+dialog.viewer {
+  width: 100vw; height: 100vh; height: 100dvh; max-width: none; max-height: none;
+  margin: 0; padding: 0; border: 0; overflow: hidden; background: var(--bg); color: var(--fg);
+}
+dialog.viewer .stage { width: 100%; height: 100%; touch-action: none; }
+dialog.viewer .tools { top: 12px; right: 12px; }
+@media print { #toc, .tools { display: none; } }
 .listing { list-style: none; padding: 0; border: 1px solid var(--border); border-radius: 6px; }
 .listing li { margin: 0; padding: 8px 16px; border-top: 1px solid var(--border); }
 .listing li:first-child { border-top: 0; }
@@ -64,9 +106,233 @@ details.frontmatter > summary { cursor: pointer; color: var(--muted); font-size:
 {{range .Entries}}<li><span class="icon">{{if .IsDir}}&#128193;{{else}}&#128196;{{end}}</span><a href="{{.Href}}">{{.Name}}</a></li>
 {{end}}</ul>
 {{else}}
+<details id="toc" hidden><summary>Contents</summary><nav aria-label="Table of contents"></nav></details>
 <article>{{.Content}}</article>
 {{end}}
 <script type="module">
+// --- Table of contents ---
+const toc = document.getElementById("toc");
+
+function buildToc() {
+  if (!toc) return;
+  const headings = [...document.querySelectorAll("article :is(h1, h2, h3, h4, h5, h6)")]
+    .filter((h) => h.textContent.trim());
+  const level = (h) => Number(h.tagName[1]);
+  const top = Math.min(...headings.map(level));
+  const list = document.createElement("ul");
+  headings.forEach((h, i) => {
+    h.id ||= `toc-heading-${i}`; // raw HTML headings have no generated id
+    const link = document.createElement("a");
+    link.href = "#" + encodeURIComponent(h.id);
+    link.textContent = h.textContent;
+    const item = document.createElement("li");
+    item.style.paddingLeft = `${level(h) - top}em`;
+    item.append(link);
+    list.append(item);
+  });
+  toc.querySelector("nav").replaceChildren(list);
+  toc.hidden = headings.length < 2;
+}
+
+if (toc) {
+  const wide = window.matchMedia("(min-width: 1000px)");
+  toc.open = wide.matches;
+  wide.addEventListener("change", () => { toc.open = wide.matches; });
+  // On small screens, collapse before the browser jumps so the target position is right.
+  toc.addEventListener("click", (e) => {
+    if (e.target.closest("a") && !wide.matches) toc.open = false;
+  });
+}
+
+// --- Pan and zoom ---
+
+// Shows el (natural size w x h) in stage, fitted at first, and makes it
+// zoomable and pannable. Inline stages take their height from the content and
+// leave plain scrolling to the page; others keep the size they have.
+function panZoom(stage, el, w, h, inline) {
+  let fit = 0, scale = 0, x = 0, y = 0;
+  let moved = false; // the current or last pointer gesture was a drag or pinch
+  const pointers = new Map();
+  stage.classList.add("stage");
+  el.classList.add("content");
+
+  // Centers content smaller than the stage, otherwise keeps its edges outside of it.
+  const clamp = (pos, size, room) =>
+    size <= room ? (room - size) / 2 : Math.min(0, Math.max(room - size, pos));
+
+  function apply() {
+    if (inline) {
+      const limit = Math.max(h * fit, window.innerHeight * .8);
+      stage.style.height = `${Math.min(h * scale, limit)}px`;
+    }
+    x = clamp(x, w * scale, stage.clientWidth);
+    y = clamp(y, h * scale, stage.clientHeight);
+    // Resizing instead of a scale transform keeps vector content sharp.
+    el.style.width = `${w * scale}px`;
+    el.style.height = `${h * scale}px`;
+    el.style.transform = `translate(${x}px, ${y}px)`;
+    stage.classList.toggle("zoomed", scale > fit * 1.001);
+  }
+  function zoom(factor, cx = stage.clientWidth / 2, cy = stage.clientHeight / 2) {
+    const next = Math.min(Math.max(scale * factor, fit), Math.max(8, fit * 8));
+    x = cx - (cx - x) * next / scale;
+    y = cy - (cy - y) * next / scale;
+    scale = next;
+    apply();
+  }
+  function pan(dx, dy) { x += dx; y += dy; apply(); }
+  function reset() { scale = fit; apply(); }
+
+  new ResizeObserver(() => {
+    if (!stage.clientWidth) return; // hidden, e.g. in a closed <details>
+    const next = inline
+      ? Math.min(1, stage.clientWidth / w)
+      : Math.min(4, stage.clientWidth / w, stage.clientHeight / h);
+    if (next === fit) return;
+    scale = fit ? scale * next / fit : next;
+    fit = next;
+    apply();
+  }).observe(stage);
+
+  const local = (cx, cy) => {
+    const box = stage.getBoundingClientRect();
+    return [cx - box.left, cy - box.top];
+  };
+  stage.addEventListener("wheel", (e) => {
+    // Trackpad pinches arrive as wheel events with ctrlKey set.
+    if (inline && !e.ctrlKey && !e.metaKey) return;
+    e.preventDefault();
+    const delta = e.deltaY * (e.deltaMode === WheelEvent.DOM_DELTA_LINE ? 30 : 1);
+    const speed = e.ctrlKey && Math.abs(delta) < 50 ? .01 : .002;
+    zoom(Math.exp(-delta * speed), ...local(e.clientX, e.clientY));
+  }, { passive: false });
+
+  stage.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0 || e.target.closest(".tools")) return;
+    if (!pointers.size) moved = false;
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  });
+  stage.addEventListener("pointermove", (e) => {
+    const last = pointers.get(e.pointerId);
+    if (!last) return;
+    if (!e.buttons) { release(e); return; } // released outside of the stage
+    const dx = e.clientX - last.x, dy = e.clientY - last.y;
+    if (pointers.size === 1) {
+      if (!stage.classList.contains("zoomed")) return;
+      if (!moved && Math.hypot(dx, dy) < 4) return; // still a click
+    }
+    if (!stage.hasPointerCapture(e.pointerId)) stage.setPointerCapture(e.pointerId);
+    moved = true;
+    stage.classList.add("dragging");
+    const other = [...pointers].find(([id]) => id !== e.pointerId)?.[1];
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (!other) { pan(dx, dy); return; }
+    // Pinch: each finger contributes half of the movement of the midpoint.
+    pan(dx / 2, dy / 2);
+    const before = Math.hypot(last.x - other.x, last.y - other.y);
+    const after = Math.hypot(e.clientX - other.x, e.clientY - other.y);
+    if (before && after) {
+      zoom(after / before, ...local((e.clientX + other.x) / 2, (e.clientY + other.y) / 2));
+    }
+  });
+  function release(e) {
+    pointers.delete(e.pointerId);
+    if (!pointers.size) stage.classList.remove("dragging");
+  }
+  stage.addEventListener("pointerup", release);
+  stage.addEventListener("pointercancel", release);
+  // A drag must not follow links in the chart or close the viewer.
+  stage.addEventListener("click", (e) => {
+    if (moved && !e.target.closest(".tools")) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+    }
+  }, true);
+  stage.addEventListener("dragstart", (e) => e.preventDefault());
+
+  return { zoom, pan, reset };
+}
+
+function toolbar(view, ...extra) {
+  const tools = document.createElement("div");
+  tools.className = "tools";
+  for (const [label, icon, action] of [
+    ["Zoom in", "+", () => view.zoom(1.4)],
+    ["Zoom out", "\u2212", () => view.zoom(1 / 1.4)],
+    ["Reset zoom", "\u21ba", () => view.reset()],
+    ...extra,
+  ]) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.title = label;
+    button.setAttribute("aria-label", label);
+    button.textContent = icon;
+    button.addEventListener("click", action);
+    tools.append(button);
+  }
+  return tools;
+}
+
+// --- Fullscreen viewer ---
+function openViewer(el, w, h, label) {
+  const dialog = document.createElement("dialog");
+  dialog.className = "viewer";
+  dialog.setAttribute("aria-label", label);
+  const stage = document.createElement("div");
+  stage.append(el);
+  const view = panZoom(stage, el, w, h, false);
+  dialog.append(stage, toolbar(view, ["Close", "\u2715", () => dialog.close()]));
+  stage.addEventListener("click", (e) => { if (e.target === stage) dialog.close(); });
+  dialog.addEventListener("close", () => dialog.remove());
+  const keys = {
+    "+": () => view.zoom(1.4), "=": () => view.zoom(1.4), "-": () => view.zoom(1 / 1.4), "0": view.reset,
+    ArrowLeft: () => view.pan(60, 0), ArrowRight: () => view.pan(-60, 0),
+    ArrowUp: () => view.pan(0, 60), ArrowDown: () => view.pan(0, -60),
+  };
+  dialog.addEventListener("keydown", (e) => {
+    if (e.ctrlKey || e.metaKey || e.altKey || !keys[e.key]) return;
+    e.preventDefault();
+    keys[e.key]();
+  });
+  document.body.append(dialog);
+  dialog.showModal();
+}
+
+function setupCharts() {
+  for (const pre of document.querySelectorAll("pre.mermaid:not(.stage)")) {
+    const svg = pre.querySelector(":scope > svg"); // error graphics are nested deeper
+    const { width: w, height: h } = svg?.viewBox.baseVal ?? {};
+    if (!w || !h) continue; // failed to render
+    const view = panZoom(pre, svg, w, h, true);
+    pre.append(toolbar(view, ["Fullscreen", "\u26f6", () => openViewer(svg.cloneNode(true), w, h, "Chart")]));
+  }
+}
+
+function setupImages() {
+  for (const img of document.querySelectorAll("article img")) {
+    if (img.closest("a, button, summary")) continue; // clicking already does something
+    img.classList.add("zoomable");
+    img.tabIndex = 0;
+    img.setAttribute("role", "button");
+    img.setAttribute("aria-label", `View fullscreen: ${img.alt || "image"}`);
+    const open = () => {
+      const w = img.naturalWidth || img.clientWidth, h = img.naturalHeight || img.clientHeight;
+      if (!img.complete || !w || !h) return;
+      const full = new Image();
+      full.src = img.currentSrc || img.src;
+      full.alt = img.alt;
+      openViewer(full, w, h, img.alt || "Image");
+    };
+    img.addEventListener("click", open);
+    img.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter" && e.key !== " ") return;
+      e.preventDefault();
+      open();
+    });
+  }
+}
+
+// --- Mermaid ---
 let mermaid;
 async function renderMermaid() {
   if (!document.querySelector("pre.mermaid")) return;
@@ -77,7 +343,18 @@ async function renderMermaid() {
   }
   await mermaid.run({ querySelector: "pre.mermaid" });
 }
-await renderMermaid();
+
+async function setupArticle() {
+  buildToc();
+  setupImages();
+  try {
+    await renderMermaid();
+  } catch (err) {
+    console.error("mermaid:", err); // the other charts may still have rendered
+  }
+  setupCharts();
+}
+await setupArticle();
 {{if .Watch}}
 // Swap in the re-rendered article when the file changes, keeping the scroll position.
 const url = new URL(location.href);
@@ -87,7 +364,7 @@ new EventSource(url).onmessage = async () => {
   if (!res.ok) return;
   const doc = new DOMParser().parseFromString(await res.text(), "text/html");
   document.querySelector("article").replaceWith(doc.querySelector("article"));
-  await renderMermaid();
+  await setupArticle();
 };
 {{end}}
 </script>
